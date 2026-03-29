@@ -1,53 +1,116 @@
-import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import {
+  Injectable,
+  NotFoundException,
+  BadRequestException,
+  ConflictException,
+  OnModuleInit,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, Between, Not } from 'typeorm';
+import { DataSource, Repository, Between, Not } from 'typeorm';
+import Redis from 'ioredis';
 import { Appointment, AppointmentStatus, MedicalPriority } from '../entities/appointment.entity';
 import { DoctorAvailability } from '../entities/doctor-availability.entity';
 import { CreateAppointmentDto } from '../dto/create-appointment.dto';
 
+const SLOT_LOCK_TTL_MS = 10_000; // 10 s — enough for the DB transaction
+
 @Injectable()
-export class AppointmentService {
+export class AppointmentService implements OnModuleInit {
+  private redis: Redis;
+
   constructor(
     @InjectRepository(Appointment)
     private appointmentRepository: Repository<Appointment>,
     @InjectRepository(DoctorAvailability)
     private availabilityRepository: Repository<DoctorAvailability>,
+    private readonly dataSource: DataSource,
+    private readonly config: ConfigService,
   ) {}
+
+  onModuleInit() {
+    this.redis = new Redis({
+      host: this.config.get('REDIS_HOST', 'localhost'),
+      port: this.config.get<number>('REDIS_PORT', 6379),
+      password: this.config.get('REDIS_PASSWORD'),
+      lazyConnect: true,
+    });
+  }
 
   async create(createAppointmentDto: CreateAppointmentDto): Promise<Appointment> {
     const appointmentDate = new Date(createAppointmentDto.appointmentDate);
+    const slotKey = this.slotLockKey(createAppointmentDto.doctorId, appointmentDate);
 
-    // Check doctor availability
-    const isAvailable = await this.checkDoctorAvailability(
-      createAppointmentDto.doctorId,
-      appointmentDate,
-      createAppointmentDto.duration,
-    );
-
-    if (!isAvailable) {
-      throw new BadRequestException('Doctor is not available at the requested time');
+    // Distributed lock: prevents double-booking across multiple API instances
+    const acquired = await this.redis.set(slotKey, '1', 'PX', SLOT_LOCK_TTL_MS, 'NX');
+    if (!acquired) {
+      throw new ConflictException('This time slot is currently being booked. Please try again.');
     }
 
-    // Check specialty match if specified
-    if (createAppointmentDto.specialty) {
-      const hasSpecialty = await this.checkDoctorSpecialty(
-        createAppointmentDto.doctorId,
-        createAppointmentDto.specialty,
-      );
-      if (!hasSpecialty) {
-        throw new BadRequestException('Doctor does not have the required specialty');
-      }
+    try {
+      return await this.dataSource.transaction(async (manager) => {
+        // Pessimistic lock on the availability row — serialises concurrent DB transactions
+        const availability = await manager
+          .getRepository(DoctorAvailability)
+          .createQueryBuilder('a')
+          .setLock('pessimistic_write')
+          .where('a.doctorId = :doctorId', { doctorId: createAppointmentDto.doctorId })
+          .andWhere('a.dayOfWeek = :dow', { dow: appointmentDate.getDay() || 7 })
+          .andWhere('a.isActive = true')
+          .getOne();
+
+        if (!availability) {
+          throw new BadRequestException('Doctor is not available at the requested time');
+        }
+
+        // Validate time window
+        const appointmentTime = appointmentDate.getHours() * 60 + appointmentDate.getMinutes();
+        const [sh, sm] = availability.startTime.split(':').map(Number);
+        const [eh, em] = availability.endTime.split(':').map(Number);
+        if (
+          appointmentTime < sh * 60 + sm ||
+          appointmentTime + createAppointmentDto.duration > eh * 60 + em
+        ) {
+          throw new BadRequestException('Appointment time is outside doctor availability hours');
+        }
+
+        // Check specialty
+        if (
+          createAppointmentDto.specialty &&
+          !availability.specialties?.includes(createAppointmentDto.specialty)
+        ) {
+          throw new BadRequestException('Doctor does not have the required specialty');
+        }
+
+        // Conflict check inside the same transaction (reads committed rows + locked row)
+        const startOfSlot = new Date(appointmentDate);
+        const endOfSlot = new Date(appointmentDate.getTime() + createAppointmentDto.duration * 60_000);
+
+        const conflict = await manager.getRepository(Appointment).count({
+          where: {
+            doctorId: createAppointmentDto.doctorId,
+            appointmentDate: Between(startOfSlot, endOfSlot),
+            status: Not(AppointmentStatus.CANCELLED),
+          },
+        });
+
+        if (conflict > 0) {
+          throw new ConflictException('Doctor already has an appointment in this time slot');
+        }
+
+        const appointment = manager.getRepository(Appointment).create({
+          ...createAppointmentDto,
+          appointmentDate,
+          telemedicineLink: createAppointmentDto.isTelemedicine
+            ? `https://telemedicine.app/room/${Date.now()}`
+            : null,
+        });
+
+        return manager.getRepository(Appointment).save(appointment);
+      });
+    } finally {
+      await this.redis.del(slotKey);
     }
-
-    const appointment = this.appointmentRepository.create({
-      ...createAppointmentDto,
-      appointmentDate,
-      telemedicineLink: createAppointmentDto.isTelemedicine
-        ? `https://telemedicine.app/room/${Date.now()}`
-        : null,
-    });
-
-    return this.appointmentRepository.save(appointment);
   }
 
   async findAll(): Promise<Appointment[]> {
@@ -73,7 +136,6 @@ export class AppointmentService {
       startOfDay.setHours(0, 0, 0, 0);
       const endOfDay = new Date(date);
       endOfDay.setHours(23, 59, 59, 999);
-
       whereCondition.appointmentDate = Between(startOfDay, endOfDay);
     }
 
@@ -86,30 +148,18 @@ export class AppointmentService {
 
   async updateStatus(id: string, status: AppointmentStatus): Promise<Appointment> {
     const appointment = await this.appointmentRepository.findOne({ where: { id } });
-    if (!appointment) {
-      throw new NotFoundException(`Appointment with ID ${id} not found`);
-    }
-
+    if (!appointment) throw new NotFoundException(`Appointment with ID ${id} not found`);
     appointment.status = status;
     return this.appointmentRepository.save(appointment);
   }
 
   async getAvailableSlots(doctorId: string, date: Date): Promise<string[]> {
-    const dayOfWeek = date.getDay() || 7; // Convert Sunday (0) to 7
-
+    const dayOfWeek = date.getDay() || 7;
     const availability = await this.availabilityRepository.findOne({
-      where: {
-        doctorId,
-        dayOfWeek,
-        isActive: true,
-      },
+      where: { doctorId, dayOfWeek, isActive: true },
     });
+    if (!availability) return [];
 
-    if (!availability) {
-      return [];
-    }
-
-    // Get existing appointments for the day
     const startOfDay = new Date(date);
     startOfDay.setHours(0, 0, 0, 0);
     const endOfDay = new Date(date);
@@ -126,55 +176,12 @@ export class AppointmentService {
     return this.calculateAvailableSlots(availability, existingAppointments, date);
   }
 
-  private async checkDoctorAvailability(
-    doctorId: string,
-    appointmentDate: Date,
-    duration: number,
-  ): Promise<boolean> {
-    const dayOfWeek = appointmentDate.getDay() || 7;
+  // ─── Private helpers ───────────────────────────────────────────────────────
 
-    const availability = await this.availabilityRepository.findOne({
-      where: {
-        doctorId,
-        dayOfWeek,
-        isActive: true,
-      },
-    });
-
-    if (!availability) return false;
-
-    // Check if appointment time falls within availability hours
-    const appointmentTime = appointmentDate.getHours() * 60 + appointmentDate.getMinutes();
-    const [startHour, startMin] = availability.startTime.split(':').map(Number);
-    const [endHour, endMin] = availability.endTime.split(':').map(Number);
-    const startTime = startHour * 60 + startMin;
-    const endTime = endHour * 60 + endMin;
-
-    if (appointmentTime < startTime || appointmentTime + duration > endTime) {
-      return false;
-    }
-
-    // Check for conflicts with existing appointments
-    const startOfSlot = new Date(appointmentDate);
-    const endOfSlot = new Date(appointmentDate.getTime() + duration * 60000);
-
-    const conflictingAppointments = await this.appointmentRepository.count({
-      where: {
-        doctorId,
-        appointmentDate: Between(startOfSlot, endOfSlot),
-        status: Not(AppointmentStatus.CANCELLED),
-      },
-    });
-
-    return conflictingAppointments === 0;
-  }
-
-  private async checkDoctorSpecialty(doctorId: string, specialty: string): Promise<boolean> {
-    const availability = await this.availabilityRepository.findOne({
-      where: { doctorId, isActive: true },
-    });
-
-    return availability?.specialties?.includes(specialty) || false;
+  private slotLockKey(doctorId: string, date: Date): string {
+    // Round to the minute so concurrent requests for the same slot share the key
+    const ts = Math.floor(date.getTime() / 60_000) * 60_000;
+    return `appointment:lock:${doctorId}:${ts}`;
   }
 
   private calculateAvailableSlots(
@@ -192,12 +199,11 @@ export class AppointmentService {
     while (currentTime + availability.slotDuration <= endTime) {
       const slotStart = new Date(date);
       slotStart.setHours(Math.floor(currentTime / 60), currentTime % 60, 0, 0);
-
-      const slotEnd = new Date(slotStart.getTime() + availability.slotDuration * 60000);
+      const slotEnd = new Date(slotStart.getTime() + availability.slotDuration * 60_000);
 
       const hasConflict = existingAppointments.some((apt) => {
         const aptStart = new Date(apt.appointmentDate);
-        const aptEnd = new Date(aptStart.getTime() + apt.duration * 60000);
+        const aptEnd = new Date(aptStart.getTime() + apt.duration * 60_000);
         return slotStart < aptEnd && slotEnd > aptStart;
       });
 

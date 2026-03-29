@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { ConfigModule } from '@nestjs/config';
 import { TypeOrmModule } from '@nestjs/typeorm';
 
 // Entities
@@ -20,6 +21,7 @@ import { DoctorAvailabilityController } from './controllers/doctor-availability.
 
 @Module({
   imports: [
+    ConfigModule,
     TypeOrmModule.forFeature([
       Appointment,
       DoctorAvailability,
