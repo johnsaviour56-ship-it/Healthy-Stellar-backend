@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { ConfigModule } from '@nestjs/config';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { BullModule } from '@nestjs/bull';
 import { GdprController } from './controllers/gdpr.controller';
@@ -21,6 +22,7 @@ import { AuditLogEntity } from '../common/audit/audit-log.entity';
 
 @Module({
   imports: [
+    ConfigModule,
     TypeOrmModule.forFeature([
       GdprRequest,
       User,
